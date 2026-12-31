@@ -131,6 +131,24 @@ export const speechStream = defineSubscription({
   event: audio.element.extend({ index: z.number().int().nonnegative() }),
 });
 
+export const agentRemovalEvent = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("agent"), id: z.string().min(1) }),
+  z.object({ kind: z.literal("workspace"), id: z.string().min(1) }),
+]);
+export type AgentRemovalEvent = z.infer<typeof agentRemovalEvent>;
+
+export const agentRemovalStream = defineSubscription({
+  name: "reader.agent-removal",
+  input: z.object({}),
+  event: agentRemovalEvent,
+});
+
+export const agentAliveRpc = defineRpc({
+  name: "reader.agent-alive",
+  input: z.object({ agentId: z.string().min(1).max(256) }),
+  output: z.object({ alive: z.boolean() }),
+});
+
 // A reader can join mid-synthesis, replay a buffered clip, or wait for the next one.
 export class SpeechBuffer {
   readonly clips: AudioParts = [];

@@ -44,10 +44,10 @@ pip install edge-tts aiohttp
 
 ## Install
 
-For the version with synchronized highlighting and automatic scrolling, install the Git tag:
+For the latest release, install the Git tag:
 
 ```bash
-paseo plugin add git:https://github.com/steven203011/paseo-read-aloud.git --ref v1.1.0
+paseo plugin add git:https://github.com/steven203011/paseo-read-aloud.git --ref v1.2.0
 ```
 
 Or use the latest version approved by the Paseo registry, which may lag behind GitHub:

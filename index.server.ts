@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Speech } from "./server/speech";
 import {
-  bookmark, initialBookmark, normalizeSpeed, normalizeVoice, progressRpc, speakRpc, speechStream,
-  voiceSettings, type Bookmark,
+  agentAliveRpc, agentRemovalStream, bookmark, initialBookmark, normalizeSpeed, normalizeVoice, progressRpc, speakRpc, speechStream,
+  voiceSettings, type AgentRemovalEvent, type Bookmark,
 } from "./shared/reader";
 
 const DEFAULTS_KEY = "_defaults";
@@ -78,6 +78,58 @@ export default function contribute(server: PluginServerContext) {
       await push({ ...clip, index });
     }
   });
+  const removalListeners = new Set<(event: AgentRemovalEvent) => void>();
+  const emitRemoval = (event: AgentRemovalEvent) => {
+    for (const listener of [...removalListeners]) {
+      listener(event);
+    }
+  };
+  const stopHooks: Array<() => void> = [];
+  if (typeof server.addHook === "function") {
+    stopHooks.push(
+      server.addHook("agent.archive.after", async ({ agent }) => {
+        emitRemoval({ kind: "agent", id: agent.id });
+      }),
+    );
+    stopHooks.push(
+      server.addHook("workspace.archive.after", async ({ workspace }) => {
+        emitRemoval({ kind: "workspace", id: workspace.id });
+      }),
+    );
+  }
+  server.handle(agentRemovalStream, (_input, { push, signal }) => {
+    const listener = (event: AgentRemovalEvent) => {
+      if (!signal.aborted) {
+        void push(event).catch(() => {});
+      }
+    };
+    removalListeners.add(listener);
+    return () => {
+      removalListeners.delete(listener);
+    };
+  });
+  server.handle(agentAliveRpc, async ({ agentId }, { paseo }) => {
+    try {
+      const refreshed = await paseo.agents.ref(agentId).refresh();
+      if (!refreshed || refreshed.agent.archivedAt) {
+        return { alive: false };
+      }
+      const wsId = refreshed.agent.workspaceId;
+      if (wsId) {
+        const ws = await paseo.workspaces.ref(wsId).refresh();
+        if (!ws || (ws as { archivedAt?: string | null }).archivedAt) {
+          return { alive: false };
+        }
+      }
+      return { alive: true };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/not\s*found|does\s*not\s*exist|unknown\s*agent|archived/i.test(msg)) {
+        return { alive: false };
+      }
+      return { alive: true };
+    }
+  });
   server.handle(progressRpc, ({ id, save }) => {
     const key = createHash("sha256").update(id).digest("hex");
     const entries = readBookmarks(file);
@@ -96,6 +148,8 @@ export default function contribute(server: PluginServerContext) {
     return save;
   });
   return () => {
+    for (const stop of stopHooks.reverse()) stop();
+    removalListeners.clear();
     stopSettings?.();
     speech.close();
   };

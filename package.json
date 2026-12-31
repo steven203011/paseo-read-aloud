@@ -1,6 +1,6 @@
 {
   "name": "paseo-read-aloud",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Listen to Paseo replies with synchronized word and sentence highlighting, automatic scrolling, chapters, bookmarks, and Edge, Google HD or offline voices.",
   "license": "MIT",
   "repository": {

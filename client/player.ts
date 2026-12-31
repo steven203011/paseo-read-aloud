@@ -6,12 +6,14 @@ import { alignWords, estimatedWord, timedWord, type ReadingWord } from "./read-a
 export interface Reply {
   id: string;
   agent: string;
+  workspaceId?: string;
   text: string;
 }
 
 export interface Reading extends Bookmark {
   id: string;
   agent: string;
+  workspaceId?: string;
   article: Article;
   phase: "loading" | "playing" | "paused" | "done" | "error";
   word?: ReadingWord;
@@ -164,9 +166,16 @@ export class Player {
   constructor(private client: Pick<PluginClientContext, "playAudio" | "rpc" | "subscribe">,
               private output?: ClipOutput,
               private onStopAll?: () => void,
-              private prepareClip?: (clip: AudioParts[number]) => void) {}
+              private prepareClip?: (clip: AudioParts[number]) => void,
+              private checkAgentAlive?: (agentId: string) => Promise<boolean>) {}
 
   snapshot = () => this.current;
+  setWorkspaceId = (agentId: string, workspaceId: string | null | undefined) => {
+    if (!workspaceId || !this.current || this.current.agent !== agentId || this.current.workspaceId === workspaceId) {
+      return;
+    }
+    this.set({ ...this.current, workspaceId });
+  };
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -335,10 +344,54 @@ export class Player {
     this.set(null);
   };
 
-  select = async ({ agent, id, text }: Reply) => {
+  /**
+   * Immediately stop and purge all in-memory text, audio cache, and UI state when the source
+   * agent or workspace has been archived, closed, or deleted — never writing a bookmark back.
+   */
+  discard = (agentId?: string) => {
+    if (agentId) {
+      const prefix = `${agentId}:`;
+      for (const id of [...this.prewarmed]) {
+        if (id.startsWith(prefix)) this.prewarmed.delete(id);
+      }
+      if (this.current?.agent !== agentId) return;
+    }
+    this.interrupt();
+    this.activeBatches = undefined;
+    for (const cancel of this.streams.values()) cancel();
+    this.cache.clear();
+    if (!agentId) {
+      this.prewarmed.clear();
+    }
+    this.set(null);
+  };
+
+  discardWorkspace = (workspaceId: string) => {
+    if (this.current?.workspaceId === workspaceId) {
+      this.discard(this.current.agent);
+    }
+  };
+
+  verifyCurrentAlive = async (): Promise<boolean> => {
+    const r = this.current;
+    if (!r || !this.checkAgentAlive) return true;
+    const agentId = r.agent;
+    let alive = true;
+    try {
+      alive = await this.checkAgentAlive(agentId);
+    } catch {
+      alive = true;
+    }
+    if (!alive && this.current?.agent === agentId) {
+      this.discard(agentId);
+    }
+    return alive;
+  };
+
+  select = async ({ agent, workspaceId, id, text }: Reply) => {
     this.close();
     const article = prepare(text);
-    const base = { fraction: 0, ...this.defaults, id, agent, article };
+    const base = { fraction: 0, ...this.defaults, id, agent, ...(workspaceId ? { workspaceId } : {}), article };
     if (!article.seconds) {
       this.set({ ...base, phase: "error", error: "No readable text found (links and code blocks were skipped)." });
       return;
@@ -437,6 +490,14 @@ export class Player {
   }
 
   private async read(r: Reading, revision: number) {
+    if (this.checkAgentAlive) {
+      const alive = await this.checkAgentAlive(r.agent).catch(() => true);
+      if (revision !== this.revision) return;
+      if (!alive) {
+        this.discard(r.agent);
+        return;
+      }
+    }
     const { article } = r;
     const docLang = detectArticleLang(article);
     const first = locate(article, r.fraction);

@@ -1242,3 +1242,150 @@ assert b"".join(chunks) == pcm
   execFileSync(process.platform === "win32" ? "python.exe" : "python3",
     ["-I", "-u", "-X", "utf8", "-", "."], { input: probe, encoding: "utf8" });
 });
+
+test("discarding a removed agent or workspace stops audio, wipes cache, clears all UI state, and never saves a bookmark", async t => {
+  const { host, plays, saved } = fakeHost();
+  let stoppedAll = 0;
+  let saveCalls = 0;
+  const baseRpc = host.rpc;
+  host.rpc = (contract, input) => {
+    if (contract === progressRpc && input.save) saveCalls++;
+    return baseRpc(contract, input);
+  };
+  const p = new Player(host, undefined, () => { stoppedAll++; });
+  t.after(p.close);
+
+  await p.select({ id: "agent-a:msg1:40", agent: "agent-a", workspaceId: "ws-1", text: "First paragraph.\nSecond paragraph." });
+  await next();
+  assert.equal(p.snapshot().phase, "playing");
+  assert.ok(sidebarPresentation(p.snapshot()));
+  assert.ok(pillPresentation(p.snapshot(), "agent-a"));
+
+  // Unrelated agent/workspace removal must not disturb current playback.
+  p.discard("agent-other");
+  p.discardWorkspace("ws-other");
+  assert.equal(p.snapshot().agent, "agent-a");
+
+  // Archiving/deleting the active agent immediately stops playback and clears UI without saving.
+  const savesBefore = saveCalls;
+  p.discard("agent-a");
+  assert.equal(p.snapshot(), null);
+  assert.equal(sidebarPresentation(p.snapshot()), null);
+  assert.equal(pillPresentation(p.snapshot(), "agent-a"), null);
+  assert.ok(stoppedAll >= 1);
+  assert.equal(saveCalls, savesBefore, "discard must not save bookmark back for a deleted agent");
+  assert.equal(saved.has("agent-a:msg1:40"), false);
+
+  // Archiving the workspace also immediately discards playback for agents in that workspace.
+  plays[0].resolve();
+  await next();
+  await p.select({ id: "agent-b:msg2:40", agent: "agent-b", workspaceId: "ws-2", text: "Third paragraph.\nFourth paragraph." });
+  await next();
+  p.discardWorkspace("ws-2");
+  assert.equal(p.snapshot(), null);
+  plays[1].resolve();
+});
+
+test("resuming a paused reply from a deleted or archived agent purges it immediately without playing audio", async t => {
+  const { host, plays } = fakeHost();
+  let alive = true;
+  const p = new Player(host, undefined, undefined, undefined, async () => alive);
+  t.after(p.close);
+
+  await p.select({
+    id: "gone-agent:m1:30",
+    agent: "gone-agent",
+    workspaceId: "ws-1",
+    text: "First paragraph for pause testing.\n## Chapter 2\nSecond paragraph still unread.",
+  });
+  await next();
+  p.pause();
+  plays[0].resolve();
+  await next();
+  assert.equal(p.snapshot().phase, "paused");
+
+  // Source agent is now archived or deleted while paused.
+  alive = false;
+  p.toggle();
+  await next();
+  await next();
+  assert.equal(p.snapshot(), null, "resuming a deleted agent must clear the player instead of playing");
+  assert.equal(plays.length, 1, "must never play audio after the source agent is gone");
+});
+
+test("server broadcasts agent.archive.after & workspace.archive.after over agentRemovalStream and verifies liveness via agentAliveRpc", async t => {
+  const { agentAliveRpc, agentRemovalStream } = require("../.test-build/shared/reader.js");
+  const { Speech } = require("../.test-build/server/speech.js");
+  const contribute = require("../.test-build/index.server.js").default;
+  t.mock.method(Speech.prototype, "warmup", () => {});
+
+  const handlers = new Map();
+  const hooks = new Map();
+  const stop = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: { googleCloudApiKey: "", geminiApiKey: "", geminiModel: "gemini-3.8-flash-tts" } }),
+      subscribe: () => () => {},
+    }),
+    handle: (contract, handler) => handlers.set(contract, handler),
+    addHook: (name, handler) => {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+  });
+  t.after(stop);
+
+  const pushed = [];
+  const ac = new AbortController();
+  const cleanupSub = handlers.get(agentRemovalStream)({}, {
+    signal: ac.signal,
+    push: async (ev) => { pushed.push(ev); },
+  });
+  await hooks.get("agent.archive.after")({ agent: { id: "ag-deleted" }, archivedAt: "2026-12-31T00:00:00Z" });
+  await hooks.get("workspace.archive.after")({ workspace: { id: "ws-deleted" } });
+  await next();
+  assert.deepEqual(pushed, [
+    { kind: "agent", id: "ag-deleted" },
+    { kind: "workspace", id: "ws-deleted" },
+  ]);
+  cleanupSub?.();
+
+  const makePaseo = (agentsMap, wsMap) => ({
+    agents: {
+      ref: (id) => ({
+        refresh: async () => agentsMap[id] ?? null,
+      }),
+    },
+    workspaces: {
+      ref: (id) => ({
+        refresh: async () => wsMap[id] ?? null,
+      }),
+    },
+  });
+
+  const aliveHandler = handlers.get(agentAliveRpc);
+  assert.deepEqual(
+    await aliveHandler(
+      { agentId: "ag-live" },
+      { paseo: makePaseo({ "ag-live": { agent: { id: "ag-live", archivedAt: null, workspaceId: "ws-live" } } }, { "ws-live": { id: "ws-live" } }) },
+    ),
+    { alive: true },
+  );
+  assert.deepEqual(
+    await aliveHandler(
+      { agentId: "ag-arch" },
+      { paseo: makePaseo({ "ag-arch": { agent: { id: "ag-arch", archivedAt: "2026-12-31T00:00:00Z", workspaceId: "ws-live" } } }, { "ws-live": { id: "ws-live" } }) },
+    ),
+    { alive: false },
+  );
+  assert.deepEqual(
+    await aliveHandler({ agentId: "ag-gone" }, { paseo: makePaseo({}, {}) }),
+    { alive: false },
+  );
+  assert.deepEqual(
+    await aliveHandler(
+      { agentId: "ag-in-arch-ws" },
+      { paseo: makePaseo({ "ag-in-arch-ws": { agent: { id: "ag-in-arch-ws", archivedAt: null, workspaceId: "ws-gone" } } }, {}) },
+    ),
+    { alive: false },
+  );
+});

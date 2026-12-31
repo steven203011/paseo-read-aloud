@@ -13,12 +13,14 @@ import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { isReply, plain } from "./client/article";
 import { Button, Controls } from "./client/controls";
+import { ActiveReadingGuard } from "./client/reading-guard";
 import { createVoiceSettingsScreen } from "./client/settings";
 import {
   agentDeepLink, initialPopupMode, isRunning, pillPresentation,
   Player, sidebarPresentation, type Reading, type Reply,
 } from "./client/player";
 import { followWebReply, prepareWebClip, stopAllWebAudio, webOutput } from "./client/web";
+import { agentAliveRpc, agentRemovalStream } from "./shared/reader";
 
 const schema = z.object({ text: z.string(), messageId: z.string() });
 const replyId = (agent: string, messageId: string | undefined, time: Date | string, text: string) =>
@@ -123,7 +125,20 @@ function PausedNotice({ reading, theme, onOpenPlayer, onClose }: {
 }
 
 export default function contribute(client: PluginClientContext) {
-  const player = new Player(client, webOutput(), stopAllWebAudio, prepareWebClip);
+  const player = new Player(
+    client,
+    webOutput(),
+    stopAllWebAudio,
+    prepareWebClip,
+    async (agentId) => {
+      try {
+        const res = await client.rpc(agentAliveRpc, { agentId });
+        return res.alive;
+      } catch {
+        return true;
+      }
+    },
+  );
   const openVoiceSettings =
     typeof client.openSettings === "function" ? () => client.openSettings("voices") : undefined;
 
@@ -147,7 +162,9 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function Message({ agentId, item, theme, timestamp }: PluginTimelineItemProps<z.infer<typeof schema>>) {
+  function Message(props: PluginTimelineItemProps<z.infer<typeof schema>>) {
+    const { agentId, item, theme, timestamp } = props;
+    const workspaceId = (props as { workspaceId?: string }).workspaceId;
     const { text, messageId } = item.data;
     const id = replyId(agentId, messageId, timestamp, text);
     const container = useRef<View>(null);
@@ -163,12 +180,12 @@ export default function contribute(client: PluginClientContext) {
         <View testID="assistant-message">
           <Markdown>{text}</Markdown>
         </View>
-        <ReplyActions theme={theme} reply={{ id, agent: agentId, text }} />
+        <ReplyActions theme={theme} reply={{ id, agent: agentId, workspaceId, text }} />
       </View>
     );
   }
 
-  function History({ agentId, theme, host, onChoose }: PluginComposerPillPopoverProps & { onChoose(): void }) {
+  function History({ agentId, workspaceId, theme, host, onChoose }: PluginComposerPillPopoverProps & { onChoose(): void }) {
     const paseo = usePaseo();
     const c = theme.colors;
     const query = useInfiniteQuery({
@@ -186,7 +203,7 @@ export default function contribute(client: PluginClientContext) {
           if (item.type !== "assistant_message" || !item.text.trim() ||
               (entry.turnId && entry.turnId === page.agent?.activeTurn?.turnId)) continue;
           const id = replyId(agentId, item.messageId, entry.timestamp, item.text);
-          replies.push({ id, text: item.text, agent: agentId, turn: entry.turnId || id });
+          replies.push({ id, text: item.text, agent: agentId, workspaceId, turn: entry.turnId || id });
         }
         return { replies, older: page.hasOlder ? page.startCursor : null };
       },
@@ -235,6 +252,7 @@ export default function contribute(client: PluginClientContext) {
     const showPlayer = Boolean(reading && mode === "player");
     return (
       <View style={{ width: props.layout.compact ? "100%" : 400, padding: 12, gap: 6 }}>
+        {reading ? <ActiveReadingGuard reading={reading} hostId={host.id} player={player} /> : null}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Text style={{ flex: 1, color: theme.colors.foreground, fontWeight: "600",
             fontSize: theme.fontSize?.base ?? 14 }}>
@@ -274,6 +292,7 @@ export default function contribute(client: PluginClientContext) {
     const reading = useSyncExternalStore(player.subscribe, player.snapshot);
     return (
       <View style={{ width: layout.compact ? "100%" : 400, padding: 12, gap: 6 }}>
+        {reading ? <ActiveReadingGuard reading={reading} hostId={host.id} player={player} /> : null}
         <Text style={{ color: theme.colors.foreground, fontWeight: "600",
           fontSize: theme.fontSize?.base ?? 14 }}>Read Aloud · Now Playing</Text>
         {reading ? (
@@ -292,52 +311,52 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function SidebarPlayer({ theme, openPopover }: PluginSidebarItemProps) {
-    const key = useSyncExternalStore(player.subscribe, () => {
-      const s = sidebarPresentation(player.snapshot());
-      return s ? `${s.icon}\0${s.running ? "1" : "0"}\0${s.label}` : "";
-    });
-    if (!key) return null;
-    const [icon, runFlag, label] = key.split("\0");
-    const running = runFlag === "1";
+  function SidebarPlayer({ theme, host, openPopover }: PluginSidebarItemProps) {
+    const reading = useSyncExternalStore(player.subscribe, player.snapshot);
+    const s = sidebarPresentation(reading);
+    if (!reading || !s) return null;
+    const { icon, running, label } = s;
     return (
-      <SidebarRow
-        icon={icon}
-        label={label}
-        active={running}
-        onPress={() => openPopover(GlobalPopup)}
-        trailing={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-            <Pressable accessibilityRole="button" accessibilityLabel={running ? "Pause reading" : "Resume reading"}
-              onPress={player.toggle}
-              style={({ pressed }) => ({ padding: 6, borderRadius: 6, opacity: pressed ? 0.6 : 1 })}>
-              <Icon name={running ? "Pause" : "Play"} size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel="Stop and close Read Aloud"
-              onPress={player.close}
-              style={({ pressed }) => ({ padding: 6, borderRadius: 6, opacity: pressed ? 0.6 : 1 })}>
-              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        }
-      />
+      <>
+        <ActiveReadingGuard reading={reading} hostId={host.id} player={player} />
+        <SidebarRow
+          icon={icon}
+          label={label}
+          active={running}
+          onPress={() => openPopover(GlobalPopup)}
+          trailing={
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <Pressable accessibilityRole="button" accessibilityLabel={running ? "Pause reading" : "Resume reading"}
+                onPress={player.toggle}
+                style={({ pressed }) => ({ padding: 6, borderRadius: 6, opacity: pressed ? 0.6 : 1 })}>
+                <Icon name={running ? "Pause" : "Play"} size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel="Stop and close Read Aloud"
+                onPress={player.close}
+                style={({ pressed }) => ({ padding: 6, borderRadius: 6, opacity: pressed ? 0.6 : 1 })}>
+                <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          }
+        />
+      </>
     );
   }
 
-  function ReaderPill({ agentId, openPopover, theme }: PluginComposerPillItemProps) {
-    const key = useSyncExternalStore(player.subscribe, () => {
-      const reading = player.snapshot();
-      const s = pillPresentation(reading, agentId);
-      return s && reading ? `${s.icon}\0${s.label}\0${s.title}\0${Math.round(reading.fraction * 100)}` : "";
-    });
-    if (!key) return null;
-    const [icon, label, title, percent] = key.split("\0");
+  function ReaderPill({ agentId, host, openPopover, theme }: PluginComposerPillItemProps) {
+    const reading = useSyncExternalStore(player.subscribe, player.snapshot);
+    const s = pillPresentation(reading, agentId);
+    if (!reading) return null;
+    if (!s) return <ActiveReadingGuard reading={reading} hostId={host.id} player={player} />;
+    const { icon, label, title } = s;
+    const percent = Math.round(reading.fraction * 100);
     return (
       <View>
+        <ActiveReadingGuard reading={reading} hostId={host.id} player={player} />
         <ComposerPill icon={icon} label={label} title={title} onPress={() => openPopover(Popup)} />
         <View pointerEvents="none" style={{ position: "absolute", left: 14, right: 14, bottom: 2,
           height: 2, borderRadius: 1, backgroundColor: theme.colors.border }}>
-          <View style={{ height: 2, borderRadius: 1, backgroundColor: theme.colors.accent, width: `${Number(percent)}%` }} />
+          <View style={{ height: 2, borderRadius: 1, backgroundColor: theme.colors.accent, width: `${percent}%` }} />
         </View>
       </View>
     );
@@ -355,6 +374,42 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanups: (() => void)[] = [];
+  if (typeof client.subscribe === "function") {
+    let disposed = false;
+    let currentStop: (() => void) | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRetry = () => {
+      if (disposed || retryTimer) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        connectRemovalStream();
+      }, 3_000);
+    };
+    const connectRemovalStream = () => {
+      if (disposed) return;
+      try {
+        const handle = client.subscribe(agentRemovalStream, {}, (event) => {
+          if (event.kind === "agent") {
+            player.discard(event.id);
+          } else if (event.kind === "workspace") {
+            player.discardWorkspace(event.id);
+          }
+        }, {
+          onClosed: () => scheduleRetry(),
+        });
+        currentStop = handle;
+        void handle.ready.catch(() => scheduleRetry());
+      } catch {
+        scheduleRetry();
+      }
+    };
+    connectRemovalStream();
+    cleanups.push(() => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      currentStop?.();
+    });
+  }
   if (typeof client.addSettingsScreen === "function") {
     cleanups.push(
       client.addSettingsScreen({
